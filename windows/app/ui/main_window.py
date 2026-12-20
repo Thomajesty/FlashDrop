@@ -1516,6 +1516,9 @@ class MainWindow(QMainWindow):
             self.msgs[pid] = merged
         else:
             self.msgs[pid] = msgs
+        # ★ v1.18.47：修复历史里 path=None 的已接收文件（懒加载路径）
+        for m in self.msgs[pid]:
+            self._repair_msg_path(m, pid)
         self._partial.discard(pid)
         return True
 
@@ -2095,6 +2098,11 @@ class MainWindow(QMainWindow):
         for pid in self.peers:  # 加载历史
             if pid not in self.msgs:
                 self.msgs[pid] = self.history.load(pid)
+            # ★ v1.18.47：修复历史里 path=None 的已接收文件 ——
+            #   不只 load 后修，已在内存的消息（实时接收留下的 started
+            #   快照）也要修，否则重启后第一批消息仍显示空白。
+            for m in self.msgs[pid]:
+                self._repair_msg_path(m, pid)
 
         sel_ids = {i.data(Qt.UserRole) for i in self.device_list.selectedItems()}
         self._rebuilding = True
@@ -3032,6 +3040,61 @@ class MainWindow(QMainWindow):
                     if id(m) not in live_ids:
                         d.pop(k, None)
 
+    def _repair_msg_path(self, m: dict, pid: str = None):
+        """修复历史消息里 path 缺失的图片/文件（重启后能正常显示缩略图）。
+
+        ★ v1.18.47：真实 history 里所有接收图片都是 state=started/path=None
+        —— 传输中途快照落盘，终态 done 的 path 未写回（设备传输中断时
+        终态事件丢失）。文件其实**已存在于磁盘**
+        `<save_dir>/<设备名>/<文件名>`，但 _image_source() 因 path=None
+        返回 None → 气泡只剩头像、内容空白；而"全部设备"视图显示的是
+        另一批有 path 的消息，所以看起来像"串了"。
+        这里按 `设备名/文件名` 在 save_dir 下定位真实文件并回填，
+        同时按 peer_id 兜底搜索（设备名改过的情况）。"""
+        if m.get("kind") != "file" or m.get("dir") != "in":
+            return
+        p = m.get("path")
+        if p and os.path.isfile(p):
+            return
+        # 已尝试过修复但仍找不到文件（文件真被删了）—— 不每次刷新都重搜
+        if m.get("_path_repair_done"):
+            return
+        name = m.get("file")
+        if not name:
+            return
+        try:
+            base = self.cfg["save_dir"]
+        except Exception:
+            return
+        if not base or not os.path.isdir(base):
+            return
+        candidates = []
+        # 1) 设备名文件夹（node 落盘口径：safe_folder(display_name)）
+        peer_name = m.get("peer_name") or ""
+        if not peer_name and pid:
+            peer_name = (self.cfg.get("peer_aliases") or {}).get(pid, "") \
+                if isinstance(self.cfg, dict) else ""
+        if peer_name:
+            from .. import util
+            candidates.append(os.path.join(base, util.safe_folder(peer_name), name))
+        # 2) 一层遍历：任意设备文件夹下同名文件（改过备注名/多设备同名）
+        try:
+            for entry in os.listdir(base):
+                d = os.path.join(base, entry)
+                if os.path.isdir(d):
+                    candidates.append(os.path.join(d, name))
+        except Exception:
+            pass
+        for c in candidates:
+            if os.path.isfile(c):
+                m["path"] = c
+                m["state"] = "done" if m.get("state") == "started" else m.get("state")
+                # 不在这里 upsert：接收路径后续 _refresh_msg 会写回；
+                # 历史加载路径每次加载都会走本兜底，无需重复写盘
+                return
+        # 搜过一遍没找到：打标避免每次设备刷新都重复遍历目录
+        m["_path_repair_done"] = True
+
     def _append_msg(self, pid: str, m: dict, notify=False):
         if pid not in self.msgs:
             # 懒加载：该设备历史尚未读入，先只放新消息，视图切换时补全
@@ -3312,6 +3375,11 @@ class MainWindow(QMainWindow):
                           "total_chunks", "have_chunks", "attempt"):
                     if e.get(f) is not None:
                         m[f] = e[f]
+            # ★ v1.18.47：终态事件 path 缺失时（设备传输中断/ACK 丢失），
+            #   按设备名+文件名从 save_dir 找回已落盘文件 —— 保证气泡
+            #   立刻显示缩略图，且落盘的是完整 done 快照而非 started。
+            if state in ("done", "ok"):
+                self._repair_msg_path(m, pid)
             # offer 仅是预告，不立刻上屏；进入实际流程后首次事件时上屏
             if not m.get("_appended") and state != "offer":
                 m["_appended"] = True

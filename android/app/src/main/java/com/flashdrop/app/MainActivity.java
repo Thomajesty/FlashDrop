@@ -4525,6 +4525,12 @@ public class MainActivity extends Activity {
     }
 
     private boolean hasThumbSource(Msg m) {
+        // ★ v1.18.47：图片消息即使 path/open/src 全空也要尝试加载 ——
+        //   历史数据里传输中断的图片 state=started/path=None，但文件其实
+        //   已落盘（Download/FlashDrop/设备名/文件名）。loadThumbAsync
+        //   内部已有按文件名兜底 decodeSampled(null, ..., m.file)，
+        //   这里放宽门槛才能让兜底真正生效（否则气泡只剩头像、内容空白）。
+        if (FdUtil.isImageMime(m.mime) && !TextUtils.isEmpty(m.file)) return true;
         return !TextUtils.isEmpty(m.path) || !TextUtils.isEmpty(m.open)
                 || !TextUtils.isEmpty(m.src);
     }
